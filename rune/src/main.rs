@@ -1,33 +1,48 @@
 //! Secria Mail — native Rune desktop client for the zero-access Secria mail service.
 //!
-//! The UI is plain Rune views in OpenCode's dark visual language; mail logic lives in the
+//! The UI is plain Rune views in OpenCode's light visual language; mail logic lives in the
 //! local sidecar (`../server.ts`), which talks to Secria's REST API and decrypts messages
 //! on this machine. This app starts that sidecar if needed, then drives it over localhost.
 //!
 //! `cargo run` opens the window; `-- --snap out.png [--scene name]` renders headless.
+//! Shortcuts: c = compose, r = refresh, j/k or arrows = move selection, Esc = close dialog.
 
 #![forbid(unsafe_code)]
 
 use std::process::{Command, Stdio};
 
 use rune::tok::type_;
-use rune::{App, AppHandle, AppSpec, Color, Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
+use rune::{
+    App, AppHandle, AppSpec, Color, Cx, El, KeyEvent, Key, ScrollSpec, TextEdit, TextStyle, Tx,
+    col, el, row, text, text_input,
+};
 
 // OpenCode light theme (packages/desktop/apps/desktop/assets/theme.json, `light` section).
 // Rune colors are linear-light; these are the sRGB hexes converted to linear.
 const BG: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }; // grey-50 #ffffff
-const DEEP: Color = Color { r: 0.95597, g: 0.95597, b: 0.95597, a: 1.0 }; // grey-100 #fafafa (sidebar)
-const LAYER: Color = Color { r: 0.88792, g: 0.88792, b: 0.88792, a: 1.0 }; // grey-200 #f2f2f2 (inputs)
+const DEEP: Color = Color { r: 0.95597, g: 0.95597, b: 0.95597, a: 1.0 }; // grey-100 #fafafa
+const LAYER: Color = Color { r: 0.88792, g: 0.88792, b: 0.88792, a: 1.0 }; // grey-200 #f2f2f2
 const TEXT: Color = Color { r: 0.00802, g: 0.00802, b: 0.00802, a: 1.0 }; // grey-1100 #161616
 const MUTED: Color = Color { r: 0.10702, g: 0.10702, b: 0.10702, a: 1.0 }; // grey-700 #5c5c5c
 const FAINT: Color = Color { r: 0.21586, g: 0.21586, b: 0.21586, a: 1.0 }; // grey-600 #808080
 const ACCENT: Color = Color { r: 0.04374, g: 0.10702, b: 0.92158, a: 1.0 }; // blue-600 #3b5cf6
+const ACCENT_TINT: Color = Color { r: 0.04374, g: 0.10702, b: 0.92158, a: 0.10 };
 const ON_ACCENT: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
 const BORDER: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.10 }; // alpha-dark-10
-const HOVER: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.06 };
+const HOVER: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.05 };
 const SCRIM: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.5 };
+const ERR: Color = Color { r: 0.69385, g: 0.02738, b: 0.0452, a: 1.0 }; // red #d92e3c
+const TRANSPARENT: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
 
 const FOLDERS: [&str; 7] = ["inbox", "sent", "drafts", "archive", "trash", "starred", "all"];
+
+const F_BRAND: TextStyle = TextStyle::new(15.0, 700.0);
+const F_SUBJECT: TextStyle = TextStyle::new(13.0, 600.0);
+const F_BODY: TextStyle = TextStyle::new(13.0, 400.0);
+const F_META: TextStyle = TextStyle::new(11.5, 400.0);
+const F_SMALL: TextStyle = TextStyle::new(11.0, 500.0);
+const F_SECTION: TextStyle = TextStyle::new(10.5, 700.0).tracking(0.8);
+const F_TITLE: TextStyle = TextStyle::new(17.0, 700.0);
 
 #[derive(Clone, Default)]
 struct Msg {
@@ -131,6 +146,39 @@ fn load_messages(handle: &AppHandle<State>, email: String, folder: String, query
     });
 }
 
+fn refresh_current(s: &mut State) {
+    if s.active.is_empty() { return }
+    let h = s.handle.clone().unwrap();
+    s.status = "loading…".into();
+    s.err = false;
+    load_messages(&h, s.active.clone(), s.folder.clone(), None);
+}
+
+fn select_index(s: &mut State, i: usize) {
+    let Some(m) = s.messages.get(i).cloned() else { return };
+    s.selected = Some(i);
+    let mid = m.message_id.clone();
+    let email = s.active.clone();
+    s.thread = vec![m];
+    let h = s.handle.clone().unwrap();
+    std::thread::spawn(move || {
+        let res = http("GET", &format!("/api/mail/{email}/thread?messageId={mid}"), None);
+        h.update(move |s: &mut State, _: &mut Tx| {
+            if let Ok(raw) = res { s.thread = parse_msgs(&raw); }
+        });
+    });
+}
+
+fn move_selection(s: &mut State, delta: i64) -> bool {
+    if s.messages.is_empty() { return false }
+    let next = match s.selected {
+        Some(i) => (i as i64 + delta).clamp(0, s.messages.len() as i64 - 1) as usize,
+        None => if delta > 0 { 0 } else { s.messages.len() - 1 },
+    };
+    select_index(s, next);
+    true
+}
+
 /// Bring the sidecar up if needed, load accounts, and open the first mailbox.
 fn boot(handle: &AppHandle<State>) {
     let h = handle.clone();
@@ -164,6 +212,29 @@ fn boot(handle: &AppHandle<State>) {
     });
 }
 
+fn on_key(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
+    match &ev.key {
+        Key::Escape => {
+            if s.show_add || s.show_compose {
+                s.show_add = false;
+                s.show_compose = false;
+                true
+            } else { false }
+        }
+        Key::Text(t) if t.eq_ignore_ascii_case("c") => {
+            if !s.show_add && !s.show_compose && !s.accounts.is_empty() { s.show_compose = true; true } else { false }
+        }
+        Key::Text(t) if t.eq_ignore_ascii_case("r") => {
+            if !s.show_add && !s.show_compose { refresh_current(s); true } else { false }
+        }
+        Key::Text(t) if t.eq_ignore_ascii_case("j") => move_selection(s, 1),
+        Key::Text(t) if t.eq_ignore_ascii_case("k") => move_selection(s, -1),
+        Key::Down => move_selection(s, 1),
+        Key::Up => move_selection(s, -1),
+        _ => false,
+    }
+}
+
 fn short_date(d: &str) -> String {
     // "2026-12-20T11:03:00Z" -> "Dec 20 11:03"; anything else passes through trimmed.
     let s = d.trim();
@@ -175,56 +246,112 @@ fn short_date(d: &str) -> String {
     format!("{} {} {}", months[mm - 1], &s[8..10], s.get(11..16).unwrap_or(""))
 }
 
-fn view(s: &State, _cx: &mut Cx<State>) -> El {
-    let handle = s.handle.clone().expect("handle set in on_ready");
+fn initials(name: &str) -> String {
+    let c = name.chars().find(|c| c.is_alphanumeric()).unwrap_or('?');
+    c.to_uppercase().collect()
+}
 
-    // ---- sidebar: brand, accounts, folders
-    let mut sidebar = col().key("sidebar").w(232.0).h_full().fill(DEEP)
-        .child(text("Secria Mail").font(type_::TITLE).color(TEXT).px(14.0).pt(14.0).pb(12.0));
+fn avatar(name: &str, size: f32) -> El {
+    el().size(size, size).radius(size / 2.0).fill(ACCENT_TINT).center()
+        .child(text(initials(name)).font(F_SMALL).color(ACCENT))
+}
+
+fn button(key: &str, label: &str, primary: bool, on_press: impl Fn(&mut State, &mut Tx) + Send + Sync + 'static) -> El {
+    let mut b = el().key(key).role("button").label(label).h(34.0).px(14.0).center().radius(8.0);
+    b = if primary {
+        b.fill(ACCENT).hover(ACCENT.alpha(0.85))
+            .child(text(label.to_string()).font(F_SUBJECT).color(ON_ACCENT))
+    } else {
+        b.fill(TRANSPARENT).hover(HOVER)
+            .child(text(label.to_string()).font(F_SUBJECT).color(MUTED))
+    };
+    b.on_press(move |s: &mut State, tx: &mut Tx| on_press(s, tx))
+}
+
+fn section_label(label: &str) -> El {
+    text(label.to_uppercase()).font(F_SECTION).color(FAINT).px(14.0).pt(14.0).pb(4.0)
+}
+
+fn input(field: &TextEdit, key: &str, label: &str, placeholder: &str, h: f32) -> El {
+    text_input(field, type_::BODY).key(key).label(label).placeholder(placeholder, FAINT)
+        .color(TEXT).w_full().h(h).px(10.0).radius(8.0).fill(LAYER)
+}
+
+fn view(s: &State, _cx: &mut Cx<State>) -> El {
+    let handle = s.handle.clone().expect("handle set before first frame");
+
+    // ---------------------------------------------------------------- sidebar
+    let mut sidebar = col().key("sidebar").w(240.0).h_full().fill(DEEP);
+
+    // brand
+    sidebar = sidebar.child(
+        row().key("brand").w_full().items_center().gap(9.0).px(14.0).pt(14.0).pb(6.0)
+            .child(el().size(26.0, 26.0).radius(7.0).fill(ACCENT).center()
+                .child(text("S").font(F_BRAND).color(ON_ACCENT)))
+            .child(text("Secria Mail").font(F_BRAND).color(TEXT)));
+
+    // accounts
+    sidebar = sidebar.child(section_label("accounts"));
+    if s.accounts.is_empty() {
+        sidebar = sidebar.child(
+            text("No accounts yet").font(F_META).color(FAINT).px(14.0).py(4.0));
+    }
     for a in &s.accounts {
         let active = *a == s.active;
         let ae = a.clone();
         let h = handle.clone();
-        let h2 = handle.clone();
         sidebar = sidebar.child(
-            row().key(format!("acct/{a}")).w_full().items_center().gap(8.0).px(14.0).py(6.0)
-                .fill(if active { HOVER } else { Color { a: 0.0, ..BORDER } })
-                .child(el().size(6.0, 6.0).radius(3.0).fill(ACCENT))
-                .child(text(a.clone()).font(type_::LABEL).color(if active { TEXT } else { FAINT }).shrink().truncate())
+            row().key(format!("acct/{a}")).role("button").label(a.clone()).w_full().items_center().gap(8.0)
+                .px(10.0).py(6.0).radius(8.0).hover(HOVER)
+                .fill(if active { LAYER } else { TRANSPARENT })
+                .child(el().w(3.0).h(16.0).radius(2.0)
+                    .fill(if active { ACCENT } else { TRANSPARENT }))
+                .child(avatar(a, 22.0))
+                .child(text(a.clone()).font(F_SMALL).color(if active { TEXT } else { MUTED }).shrink().truncate())
                 .on_press(move |st: &mut State, _: &mut Tx| {
                     st.active = ae.clone();
                     st.status = "loading…".into();
+                    st.err = false;
                     let email = ae.clone();
                     let folder = st.folder.clone();
-                    load_messages(&h2, email, folder, None);
-                    let _ = h;
+                    load_messages(&h, email, folder, None);
                 }));
     }
+
     let h_add = handle.clone();
-    sidebar = sidebar
-        .child(el().key("add-account").px(14.0).py(8.0)
-            .child(text("+ Add account").font(type_::LABEL).color(ACCENT))
-            .on_press(move |st: &mut State, _: &mut Tx| { st.show_add = true; let _ = &h_add; }))
-        .child(el().h(8.0).w_full());
+    sidebar = sidebar.child(
+        el().key("add-account").role("button").label("Add account").px(14.0).py(7.0).radius(8.0).hover(HOVER)
+            .child(text("+ Add account".to_string()).font(F_SMALL).color(ACCENT))
+            .on_press(move |st: &mut State, _: &mut Tx| { st.show_add = true; let _ = &h_add; }));
+
+    // folders
+    sidebar = sidebar.child(section_label("folders"));
     for f in FOLDERS {
         let active = f == s.folder;
         let fh = handle.clone();
         let folder = f.to_string();
         sidebar = sidebar.child(
-            el().key(format!("folder/{f}")).w_full().px(14.0).py(6.0)
-                .fill(if active { HOVER } else { Color { a: 0.0, ..BORDER } })
-                .child(text(f.to_string()).font(type_::LABEL).color(if active { TEXT } else { FAINT }))
+            el().key(format!("folder/{f}")).role("button").label(f.to_string()).w_full().px(10.0).py(6.0)
+                .radius(8.0).hover(HOVER)
+                .fill(if active { LAYER } else { TRANSPARENT })
+                .child(text(f.to_string()).font(F_SMALL).color(if active { TEXT } else { MUTED }))
                 .on_press(move |st: &mut State, _: &mut Tx| {
                     st.folder = folder.clone();
                     st.status = "loading…".into();
+                    st.err = false;
                     let email = st.active.clone();
                     load_messages(&fh, email, folder.clone(), None);
                 }));
     }
 
-    // ---- message list
-    let search = text_input(&s.search, type_::BODY).key("search").label("Search mail").placeholder("Search mail…", FAINT)
-        .color(TEXT).grow(1.0).h(34.0).px(10.0).radius(8.0).fill(LAYER)
+    // spacer + footer
+    sidebar = sidebar
+        .child(col().grow(1.0).min_h(0.0))
+        .child(text(if s.accounts.is_empty() { "local · v0.1" } else { "local · v0.1" })
+            .font(F_META).color(FAINT).px(14.0).py(10.0));
+
+    // ---------------------------------------------------------------- list pane
+    let search = input(&s.search, "search", "Search mail", "Search mail…  (press Enter)", 36.0)
         .on_edit(|st: &mut State| &mut st.search)
         .on_submit(|st: &mut State, _: &mut Tx| {
             let q = st.search.text.trim().to_string();
@@ -232,183 +359,193 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             let email = st.active.clone();
             let folder = st.folder.clone();
             st.status = "loading…".into();
+            st.err = false;
             load_messages(&h, email, folder, if q.is_empty() { None } else { Some(q) });
         });
-    let mut list = col().key("list").w(360.0).h_full().fill(BG)
-        .child(row().w_full().gap(6.0).px(10.0).py(10.0).items_center()
-            .child(search)
-            .child(el().key("compose").h(34.0).px(12.0).center().radius(8.0).fill(ACCENT)
-                .child(text("New").font(type_::LABEL).color(ON_ACCENT))
-                .on_press(|st: &mut State, _: &mut Tx| { st.show_compose = true; })))
-        .child(text(if s.status.is_empty() { String::new() } else { s.status.clone() })
-            .font(type_::LABEL).color(if s.err { TEXT } else { FAINT }).px(14.0).pb(6.0));
-    let mut rows = col().key("rows").w_full().grow(1.0).shrink().min_h(0.0)
+    let compose_btn = button("compose", "New", true, |st: &mut State, _: &mut Tx| { st.show_compose = true; });
+
+    let unread = s.messages.iter().filter(|m| m.unread).count();
+    let status_text = if s.err {
+        s.status.clone()
+    } else if s.messages.is_empty() {
+        s.status.clone()
+    } else {
+        format!("{} · {} unread", s.status, unread)
+    };
+
+    let mut rows = col().key("rows").w_full().grow(1.0).shrink().min_h(0.0).px(6.0)
         .scroll(ScrollSpec { stick_bottom: false });
+    if s.messages.is_empty() && !s.status.is_empty() && !s.err {
+        rows = rows.child(col().w_full().grow(1.0).center()
+            .child(text("No messages here").font(F_SUBJECT).color(FAINT)));
+    }
     for (i, m) in s.messages.iter().enumerate() {
         let sel = s.selected == Some(i);
         let mi = i;
         let from = m.from.clone();
         let subj = m.subject.clone();
         let date = short_date(&m.date);
-        let snip = m.body.chars().take(90).collect::<String>().replace('\n', " ");
+        let snip = m.body.chars().take(100).collect::<String>().replace('\n', " ");
         rows = rows.child(
-            el().key(format!("msg/{i}")).w_full().px(14.0).py(8.0)
-                .fill(if sel { HOVER } else { Color { a: 0.0, ..BORDER } })
+            el().key(format!("msg/{i}")).role("button").label(if subj.is_empty() { from.clone() } else { subj.clone() })
+                .w_full().px(12.0).py(9.0).radius(10.0).hover(HOVER)
+                .fill(if sel { LAYER } else { TRANSPARENT })
+                .border(if sel { 1.0 } else { 0.0 }, if sel { BORDER } else { TRANSPARENT })
                 .child(col().w_full().gap(2.0)
                     .child(row().w_full().gap(6.0).items_center()
-                        .child(if m.unread { el().size(6.0, 6.0).radius(3.0).fill(ACCENT) } else { el().size(6.0, 6.0) })
-                        .child(text(from).font(type_::LABEL).color(if m.unread { TEXT } else { FAINT }).shrink().truncate())
-                        .child(text(date).font(type_::LABEL).color(FAINT)))
-                    .child(text(subj).font(type_::BODY).color(if m.unread { TEXT } else { MUTED }).shrink().truncate())
-                    .child(text(snip).font(type_::LABEL).color(FAINT).shrink().truncate()))
-                .on_press(move |st: &mut State, _: &mut Tx| {
-                    st.selected = Some(mi);
-                    let m = st.messages.get(mi).cloned();
-                    if let Some(m) = m {
-                        let mid = m.message_id.clone();
-                        st.thread = vec![m];
-                        let h = st.handle.clone().unwrap();
-                        let email = st.active.clone();
-                        std::thread::spawn(move || {
-                            let res = http("GET", &format!("/api/mail/{email}/thread?messageId={mid}"), None);
-                            h.update(move |s: &mut State, _: &mut Tx| {
-                                if let Ok(raw) = res { s.thread = parse_msgs(&raw); }
-                            });
-                        });
-                    }
-                }));
+                        .child(el().size(6.0, 6.0).radius(3.0)
+                            .fill(if m.unread { ACCENT } else { TRANSPARENT }))
+                        .child(text(from).font(if m.unread { F_SUBJECT } else { F_SMALL })
+                            .color(if m.unread { TEXT } else { MUTED }).shrink().truncate())
+                        .child(text(date).font(F_META).color(FAINT)))
+                    .child(text(subj).font(F_SUBJECT).color(if m.unread { TEXT } else { MUTED }).shrink().truncate())
+                    .child(text(snip).font(F_META).color(FAINT).shrink().truncate()))
+                .on_press(move |st: &mut State, _: &mut Tx| { select_index(st, mi); }));
     }
-    list = list.child(rows);
 
-    // ---- reader
-    let mut reader = col().key("reader").grow(1.0).shrink().min_h(0.0).h_full().fill(BG).px(22.0).py(18.0);
+    let list = col().key("list").w(380.0).h_full().fill(BG)
+        .child(row().w_full().gap(8.0).px(12.0).pt(12.0).pb(8.0).items_center()
+            .child(search.grow(1.0))
+            .child(compose_btn))
+        .child(text(status_text).font(F_META).color(if s.err { ERR } else { FAINT }).px(14.0).pb(6.0))
+        .child(rows);
+
+    // ---------------------------------------------------------------- reader
+    let mut reader = col().key("reader").grow(1.0).shrink().min_h(0.0).h_full().fill(DEEP);
     if let Some(last) = s.thread.last() {
-        let mut body_col = col().key("body").w_full().grow(1.0).shrink().min_h(0.0)
-            .scroll(ScrollSpec { stick_bottom: false })
-            .gap(16.0);
+        let mut page = col().key("thread").w_full().grow(1.0).shrink().min_h(0.0)
+            .px(20.0).py(16.0).gap(12.0)
+            .scroll(ScrollSpec { stick_bottom: false });
         for (i, m) in s.thread.iter().enumerate() {
-            body_col = body_col.child(col().key(format!("tmsg/{i}")).w_full().gap(3.0)
-                .child(text(format!("{}  ·  {}", m.from, short_date(&m.date)))
-                    .font(type_::LABEL).color(FAINT))
-                .child(text(m.body.clone()).font(type_::BODY).color(TEXT).wrap().w_full()));
+            page = page.child(
+                el().key(format!("tmsg/{i}")).w_full().radius(12.0).fill(BG).border(1.0, BORDER)
+                    .px(16.0).py(14.0)
+                    .child(col().w_full().gap(8.0)
+                        .child(row().w_full().gap(10.0).items_center()
+                            .child(avatar(&m.from, 30.0))
+                            .child(col().gap(1.0)
+                                .child(text(m.from.clone()).font(F_SUBJECT).color(TEXT).shrink().truncate())
+                                .child(text(short_date(&m.date)).font(F_META).color(FAINT))))
+                        .child(text(m.body.clone()).font(F_BODY).color(TEXT).wrap().w_full())));
         }
         reader = reader
-            .child(text(if last.subject.is_empty() { "(no subject)".to_string() } else { last.subject.clone() })
-                .font(type_::TITLE).color(TEXT).wrap().pb(10.0))
-            .child(body_col);
+            .child(col().key("thead").w_full().px(20.0).pt(16.0).pb(10.0)
+                .child(text(if last.subject.is_empty() { "(no subject)".to_string() } else { last.subject.clone() })
+                    .font(F_TITLE).color(TEXT).wrap()))
+            .child(page);
     } else {
-        reader = reader.child(text("Select a message to read it.").font(type_::BODY).color(FAINT));
+        reader = reader.child(col().w_full().grow(1.0).center()
+            .child(col().items_center().gap(6.0)
+                .child(text("Select a message").font(F_SUBJECT).color(FAINT))
+                .child(text("or press j / k to browse").font(F_META).color(FAINT))));
     }
 
-    // ---- overlays (add account / compose)
+    // ---------------------------------------------------------------- root
     let divider = |n: u32| el().key(format!("divider/{n}")).w(1.0).h_full().fill(BORDER);
-    let mut root = row().w_full().h_full().fill(BG).child(sidebar).child(divider(0)).child(list).child(divider(1)).child(reader);
+    let mut root = row().w_full().h_full().fill(BG)
+        .child(sidebar).child(divider(0)).child(list).child(divider(1)).child(reader);
 
     if s.show_add {
-        let email_e = text_input(&s.new_email, type_::BODY).key("new-email").label("Email").placeholder("you@secria.me", FAINT)
-            .color(TEXT).w_full().h(40.0).px(10.0).radius(8.0).fill(BG)
+        let email_e = input(&s.new_email, "new-email", "Email", "you@secria.me", 40.0)
             .on_edit(|st: &mut State| &mut st.new_email);
-        let pass_e = text_input(&s.new_pass, type_::BODY).key("new-pass").label("Password").placeholder("password", FAINT)
-            .color(TEXT).w_full().h(40.0).px(10.0).radius(8.0).fill(BG)
+        let pass_e = input(&s.new_pass, "new-pass", "Password", "password", 40.0)
             .on_edit(|st: &mut State| &mut st.new_pass);
+        let save = button("add-save", "Sign in", true, |st: &mut State, _: &mut Tx| {
+            st.show_add = false;
+            let email = st.new_email.text.trim().to_string();
+            let pass = st.new_pass.text.clone();
+            let h = st.handle.clone().unwrap();
+            st.new_email.text = String::new();
+            st.new_pass.text = String::new();
+            std::thread::spawn(move || {
+                let body = serde_json::json!({ "email": email, "password": pass });
+                let res = http("POST", "/api/accounts", Some(&body));
+                let h2 = h.clone();
+                h.update(move |s: &mut State, _: &mut Tx| {
+                    match res {
+                        Ok(raw) => {
+                            let new_email = serde_json::from_str::<serde_json::Value>(&raw)
+                                .ok()
+                                .and_then(|v| v.get("email").and_then(|e| e.as_str()).map(String::from));
+                            match new_email {
+                                Some(e) => {
+                                    s.accounts.retain(|x| x != &e);
+                                    s.accounts.push(e.clone());
+                                    s.active = e.clone();
+                                    s.err = false;
+                                    s.status = format!("signed in as {e}");
+                                    load_messages(&h2, e, s.folder.clone(), None);
+                                }
+                                None => { s.err = true; s.status = "sign-in failed".into(); }
+                            }
+                        }
+                        Err(e) => { s.err = true; s.status = e; }
+                    }
+                });
+            });
+        });
+        let cancel = button("add-cancel", "Cancel", false, |st: &mut State, _: &mut Tx| { st.show_add = false; });
         root = root.child(
             el().key("add-overlay").absolute(0.0, 0.0).w_full().h_full().fill(SCRIM).center()
-                .child(col().key("add-card").w(430.0).radius(14.0).fill(LAYER).border(1.0, BORDER).padding(18.0).gap(10.0)
-                    .child(text("Add Secria account").font(type_::TITLE).color(TEXT))
-                    .child(text("Keys are derived on this machine; credentials stay local.").font(type_::LABEL).color(FAINT))
+                .child(col().key("add-card").w(430.0).radius(14.0).fill(BG).border(1.0, BORDER)
+                    .padding(20.0).gap(10.0)
+                    .child(text("Add Secria account").font(F_TITLE).color(TEXT))
+                    .child(text("Keys are derived on this machine; credentials stay local.")
+                        .font(F_META).color(MUTED))
                     .child(email_e).child(pass_e)
-                    .child(row().w_full().gap(8.0).justify_center()
-                        .child(el().key("add-save").h(38.0).px(16.0).center().radius(8.0).fill(ACCENT)
-                            .child(text("Sign in").font(type_::LABEL).color(ON_ACCENT))
-                            .on_press(|st: &mut State, _: &mut Tx| {
-                                st.show_add = false;
-                                let email = st.new_email.text.trim().to_string();
-                                let pass = st.new_pass.text.clone();
-                                let h = st.handle.clone().unwrap();
-                                st.new_email.text = String::new();
-                                st.new_pass.text = String::new();
-                                std::thread::spawn(move || {
-                                    let body = serde_json::json!({ "email": email, "password": pass });
-                                    let res = http("POST", "/api/accounts", Some(&body));
-                                    let h2 = h.clone();
-                                    h.update(move |s: &mut State, _: &mut Tx| {
-                                        match res {
-                                            Ok(raw) => {
-                                                let new_email = serde_json::from_str::<serde_json::Value>(&raw)
-                                                    .ok()
-                                                    .and_then(|v| v.get("email").and_then(|e| e.as_str()).map(String::from));
-                                                match new_email {
-                                                    Some(e) => {
-                                                        s.accounts.retain(|x| x != &e);
-                                                        s.accounts.push(e.clone());
-                                                        s.active = e.clone();
-                                                        s.err = false;
-                                                        s.status = format!("signed in as {e}");
-                                                        load_messages(&h2, e, s.folder.clone(), None);
-                                                    }
-                                                    None => { s.err = true; s.status = "sign-in failed".into(); }
-                                                }
-                                            }
-                                            Err(e) => { s.err = true; s.status = e; }
-                                        }
-                                    });
-                                });
-                            }))
-                        .child(el().key("add-cancel").h(38.0).px(16.0).center().radius(8.0).fill(Color { a: 0.0, ..BORDER })
-                            .child(text("Cancel").font(type_::LABEL).color(MUTED))
-                            .on_press(|st: &mut State, _: &mut Tx| { st.show_add = false; })))));
+                    .child(row().w_full().gap(8.0).justify_center().pt(4.0).child(save).child(cancel))));
     }
 
     if s.show_compose {
-        let to_e = text_input(&s.c_to, type_::BODY).key("c-to").label("To").placeholder("to: recipient@example.com", FAINT)
-            .color(TEXT).w_full().h(38.0).px(10.0).radius(8.0).fill(BG)
+        let to_e = input(&s.c_to, "c-to", "To", "recipient@example.com", 38.0)
             .on_edit(|st: &mut State| &mut st.c_to);
-        let sub_e = text_input(&s.c_subject, type_::BODY).key("c-sub").label("Subject").placeholder("subject", FAINT)
-            .color(TEXT).w_full().h(38.0).px(10.0).radius(8.0).fill(BG)
+        let sub_e = input(&s.c_subject, "c-sub", "Subject", "subject", 38.0)
             .on_edit(|st: &mut State| &mut st.c_subject);
-        let body_e = text_input(&s.c_body, type_::BODY).key("c-body").label("Message body").placeholder("message", FAINT)
-            .color(TEXT).w_full().h(240.0).px(10.0).py(8.0).radius(8.0).fill(BG)
+        let body_e = text_input(&s.c_body, type_::BODY).key("c-body").label("Message body")
+            .placeholder("message", FAINT)
+            .color(TEXT).w_full().h(240.0).px(10.0).py(8.0).radius(8.0).fill(LAYER)
+            .return_inserts_newline(true)
             .on_edit(|st: &mut State| &mut st.c_body);
+        let send = button("send", "Send", true, |st: &mut State, _: &mut Tx| {
+            st.show_compose = false;
+            let to = st.c_to.text.trim().to_string();
+            let subject = st.c_subject.text.clone();
+            let body = st.c_body.text.clone();
+            let email = st.active.clone();
+            st.c_to.text = String::new();
+            st.c_subject.text = String::new();
+            st.c_body.text = String::new();
+            let h = st.handle.clone().unwrap();
+            std::thread::spawn(move || {
+                let recips: Vec<String> = to.split(',').map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty()).collect();
+                let req_body = serde_json::json!({ "to": recips, "subject": subject, "body": body });
+                let res = http("POST", &format!("/api/mail/{email}/send"), Some(&req_body));
+                h.update(move |s: &mut State, _: &mut Tx| {
+                    match res {
+                        Ok(_) => { s.err = false; s.status = "message sent".into(); }
+                        Err(e) => { s.err = true; s.status = e; }
+                    }
+                });
+            });
+        });
+        let cancel = button("compose-cancel", "Cancel", false, |st: &mut State, _: &mut Tx| { st.show_compose = false; });
         root = root.child(
             el().key("compose-overlay").absolute(0.0, 0.0).w_full().h_full().fill(SCRIM).center()
-                .child(col().key("compose-card").w(560.0).radius(14.0).fill(LAYER).border(1.0, BORDER).padding(18.0).gap(8.0)
-                    .child(text("New message").font(type_::TITLE).color(TEXT))
+                .child(col().key("compose-card").w(560.0).radius(14.0).fill(BG).border(1.0, BORDER)
+                    .padding(20.0).gap(8.0)
+                    .child(text("New message").font(F_TITLE).color(TEXT))
                     .child(to_e).child(sub_e).child(body_e)
-                    .child(row().w_full().gap(8.0).justify_center()
-                        .child(el().key("send").h(38.0).px(16.0).center().radius(8.0).fill(ACCENT)
-                            .child(text("Send").font(type_::LABEL).color(ON_ACCENT))
-                            .on_press(|st: &mut State, _: &mut Tx| {
-                                st.show_compose = false;
-                                let to = st.c_to.text.trim().to_string();
-                                let subject = st.c_subject.text.clone();
-                                let body = st.c_body.text.clone();
-                                let email = st.active.clone();
-                                st.c_to.text = String::new();
-                                st.c_subject.text = String::new();
-                                st.c_body.text = String::new();
-                                let h = st.handle.clone().unwrap();
-                                std::thread::spawn(move || {
-                                    let recips: Vec<String> = to.split(',').map(|x| x.trim().to_string())
-                                        .filter(|x| !x.is_empty()).collect();
-                                    let req_body = serde_json::json!({ "to": recips, "subject": subject, "body": body });
-                                    let res = http("POST", &format!("/api/mail/{email}/send"), Some(&req_body));
-                                    h.update(move |s: &mut State, _: &mut Tx| {
-                                        match res {
-                                            Ok(_) => { s.err = false; s.status = "message sent".into(); }
-                                            Err(e) => { s.err = true; s.status = e; }
-                                        }
-                                    });
-                                });
-                            }))
-                        .child(el().key("compose-cancel").h(38.0).px(16.0).center().radius(8.0).fill(Color { a: 0.0, ..BORDER })
-                            .child(text("Cancel").font(type_::LABEL).color(MUTED))
-                            .on_press(|st: &mut State, _: &mut Tx| { st.show_compose = false; })))));
+                    .child(row().w_full().gap(8.0).justify_center().pt(4.0).child(send).child(cancel))));
     }
     root
 }
 
 fn main() {
-    let spec = AppSpec::new("Secria Mail", (1180.0, 760.0), State::blank, view);
+    let spec = AppSpec::<State> {
+        on_key: Some(on_key),
+        ..AppSpec::new("Secria Mail", (1240.0, 800.0), State::blank, view)
+    };
     let app = App::new(spec);
     let handle = app.handle();
     let init_handle = handle.clone();
