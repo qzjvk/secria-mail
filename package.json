@@ -1,0 +1,13 @@
+{
+  "name": "secria-mail",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "start": "node server.ts"
+  },
+  "dependencies": {
+    "@secria/crypto": "file:vendor/secria-crypto-0.1.0.tgz"
+  }
+}

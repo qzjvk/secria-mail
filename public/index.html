@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Secria Mail</title>
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <div class="brand"><img src="icon.svg" alt=""> Secria Mail</div>
+    <div class="side-label">Accounts</div>
+    <div id="accounts"></div>
+    <button id="add-account" class="ghost wide">+ Add account</button>
+    <div class="side-label">Folders</div>
+    <nav id="folders"></nav>
+  </aside>
+
+  <section id="listpane">
+    <div class="toolbar">
+      <input id="search" type="search" placeholder="Search mail…" autocomplete="off">
+      <button id="compose" class="primary">Compose</button>
+      <button id="refresh" class="ghost" title="Refresh">⟳</button>
+    </div>
+    <div id="status" class="status"></div>
+    <div id="messages"></div>
+  </section>
+
+  <section id="reader"><div id="reader-inner" class="empty">Select a message to read it.</div></section>
+</div>
+
+<dialog id="account-modal">
+  <form id="account-form" method="dialog">
+    <h3>Add Secria account</h3>
+    <p class="hint">Your password stays on this machine (stored in <code>~/.config/secria-mail</code>, mode 600) and is used locally to derive your encryption keys.</p>
+    <label>Email <input name="email" type="email" required placeholder="you@secria.me"></label>
+    <label>Password <input name="password" type="password" required autocomplete="current-password"></label>
+    <div id="account-error" class="error"></div>
+    <div class="row"><button value="cancel" class="ghost" formnovalidate>Cancel</button><button id="account-save" value="ok" class="primary">Sign in</button></div>
+  </form>
+</dialog>
+
+<dialog id="compose-modal">
+  <form id="compose-form" method="dialog">
+    <h3>New message</h3>
+    <label>From <select id="compose-from"></select></label>
+    <label>To <input name="to" required placeholder="recipient@example.com"></label>
+    <label>Cc <input name="cc" placeholder="optional"></label>
+    <label>Subject <input name="subject"></label>
+    <label>Body <textarea name="body" rows="12"></textarea></label>
+    <div id="compose-error" class="error"></div>
+    <div class="row"><button value="cancel" class="ghost" formnovalidate>Cancel</button><button id="send" value="ok" class="primary">Send</button></div>
+  </form>
+</dialog>
+
+<div id="toast"></div>
+<script src="app.js"></script>
+</body>
+</html>

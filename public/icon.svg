@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="env" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#a78bfa"/>
+      <stop offset="1" stop-color="#7c3aed"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="230" fill="#17112b"/>
+  <!-- envelope -->
+  <rect x="176" y="288" width="672" height="448" rx="56" fill="url(#env)"/>
+  <path d="M196 320 L512 560 L828 320" fill="none" stroke="#17112b" stroke-width="40" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- keyhole seal: encrypted mail -->
+  <circle cx="512" cy="640" r="76" fill="#17112b"/>
+  <path d="M482 668 L542 668 L528 724 L496 724 Z" fill="#a78bfa"/>
+  <circle cx="512" cy="628" r="26" fill="#a78bfa"/>
+</svg>
