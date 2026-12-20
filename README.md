@@ -9,6 +9,28 @@ no plaintext on Secria's side.
 
 ## Run
 
+### Native desktop app (Rune)
+
+```sh
+cd rune && cargo build --release
+./target/release/secria-mail-rune        # or: install to ~/.local/bin and use the menu entry
+```
+
+A native Rust GUI built on [Rune](https://github.com/anomalyco/rune) in OpenCode's light
+visual language: accounts sidebar, folders, searchable message list, thread reader and
+compose — all talking to the local sidecar over `127.0.0.1`. It starts the sidecar itself
+if it is not already running. Install and use from the menu:
+
+```sh
+install -Dm755 target/release/secria-mail-rune ~/.local/bin/secria-mail-rune
+```
+
+Headless verification: `--snap out.png`, `--tree`, `--script events.json`.
+
+### Web UI (fallback)
+
+The "Secria Mail" desktop entry launches the native app. For the browser version:
+
 ```sh
 ./launch.sh            # starts the server on 127.0.0.1:8790 and opens the UI
 ```
@@ -42,9 +64,10 @@ each with its own folders, search and compose identity.
 ## Layout
 
 ```
-server.ts            HTTP server: account store, per-account SecriaClient, REST API, static UI
+rune/                 native Rune desktop client (Rust) — src/main.rs is the whole app
+server.ts             HTTP server: account store, per-account SecriaClient, REST API, static UI
 src/secria-client.ts Secria REST API client + local E2E decryption (from secria-email-mcp)
-public/              dependency-free single-page UI (vanilla JS)
+public/              dependency-free single-page UI (vanilla JS), used by the web fallback
 launch.sh            start-if-needed + open browser
 vendor/              @secria/crypto tarball
 ```

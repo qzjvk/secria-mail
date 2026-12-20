@@ -1,0 +1,12 @@
+[package]
+name = "secria-mail-rune"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "b91bd9890ff916a277d99e58e86497f3269e2a16" }
+ureq = "2"
+serde_json = "1"
+
+[profile.release]
+strip = true
